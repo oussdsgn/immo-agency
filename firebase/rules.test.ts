@@ -398,3 +398,73 @@ describe('access codes', () => {
     await assertFails(getDoc(doc(as(jade.uid), 'residences', 'el-bahia')))
   })
 })
+
+describe('input validation (oversized or unexpected fields)', () => {
+  const BIG = 'x'.repeat(200_000)
+  const mallory = { uid: 'mallory', fullName: 'Mallory', email: 'mallory@example.com', phone: null }
+
+  it('a profile only accepts its known fields, at a reasonable size', async () => {
+    const db = as(mallory.uid)
+    await assertFails(setDoc(doc(db, 'residents', mallory.uid), { fullName: 'M', email: BIG, phone: null, prefs: {}, createdAt: serverTimestamp() }))
+    await assertFails(
+      setDoc(doc(db, 'residents', mallory.uid), {
+        fullName: 'M', email: 'm@example.com', phone: null, prefs: { reportUpdates: true, junk: BIG }, createdAt: serverTimestamp(),
+      }),
+    )
+    await assertSucceeds(ops.ensureResidentProfile(db, mallory.uid, mallory))
+    await assertFails(updateDoc(doc(db, 'residents', mallory.uid), { prefs: { reportUpdates: 'yes' } }))
+  })
+
+  it('a membership cannot carry an oversized name or contact', async () => {
+    const db = as(mallory.uid)
+    const base = { uid: mallory.uid, unitId: 'el-bahia-a-14', residenceId: 'el-bahia', code: 'BAHIA14A', occupancy: 'tenant', email: 'm@example.com', phone: null, createdAt: serverTimestamp() }
+    await assertFails(setDoc(doc(db, 'memberships', `${mallory.uid}_el-bahia-a-14`), { ...base, fullName: BIG }))
+    await assertFails(setDoc(doc(db, 'memberships', `${mallory.uid}_el-bahia-a-14`), { ...base, fullName: 'M', email: BIG }))
+  })
+
+  it('a report cannot carry an oversized resident name or unit label', async () => {
+    await expect(ops.createReport(as(amine.uid), { ...amine, fullName: BIG }, newReport('r-big-name'))).rejects.toThrow()
+    await expect(ops.createReport(as(amine.uid), amine, newReport('r-big-label', { unitLabel: { ...label, residenceName: BIG } }))).rejects.toThrow()
+    await expect(ops.createReport(as(amine.uid), amine, newReport('r-extra-label', { unitLabel: { ...label, extra: 'x' } as typeof label }))).rejects.toThrow()
+  })
+
+  it('a resident’s own receipt notification only accepts the notification fields', async () => {
+    const db = as(amine.uid)
+    const ok = { uid: amine.uid, type: 'report_submitted', reportId: 'r1', unitId: UNIT, status: 'submitted', announcementId: null, read: false, at: serverTimestamp() }
+    await assertFails(setDoc(doc(collection(db, 'notifications')), { ...ok, junk: BIG }))
+    await assertFails(setDoc(doc(collection(db, 'notifications')), { ...ok, reportId: BIG }))
+    await assertFails(setDoc(doc(collection(db, 'notifications')), { ...ok, read: true }))
+  })
+
+  it('an interest request rejects an oversized e-mail or unknown contact preference', async () => {
+    const db = as(amine.uid)
+    const ok = { listingId: 'demo-villa', uid: amine.uid, name: 'Amine', phone: '0555000001', email: null, message: null, preferredContact: 'phone', handled: false, at: serverTimestamp() }
+    await assertFails(setDoc(doc(collection(db, 'interestRequests')), { ...ok, email: BIG }))
+    await assertFails(setDoc(doc(collection(db, 'interestRequests')), { ...ok, preferredContact: 'fax' }))
+    await assertSucceeds(setDoc(doc(collection(db, 'interestRequests')), ok))
+  })
+
+  it('a staff access request rejects an oversized e-mail', async () => {
+    await assertFails(setDoc(doc(as('eve'), 'staff', 'eve'), { role: 'pending', fullName: 'Eve', email: BIG, createdAt: serverTimestamp() }))
+  })
+})
+
+describe('large residences', () => {
+  it('an announcement reaches every resident of a 600-apartment residence', async () => {
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore() as unknown as Firestore
+      for (let i = 0; i < 600; i += 300) {
+        const b = writeBatch(db)
+        for (let j = i; j < i + 300; j++) b.set(doc(db, 'residenceMembers', `big-res_u${j}`), { uid: `u${j}`, residenceId: 'big-res', unitId: `big-${j}` })
+        await b.commit()
+      }
+    })
+    const id = await ops.publishAnnouncement(as(agent.uid), {
+      residenceId: 'big-res', residenceName: 'Grande résidence', titleFr: 'Test', titleAr: 'تجربة', bodyFr: 'Texte', bodyAr: 'نص', important: false,
+    })
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      const n = await getDocs(query(collection(ctx.firestore() as unknown as Firestore, 'notifications'), where('announcementId', '==', id)))
+      expect(n.size).toBe(600)
+    })
+  })
+})
