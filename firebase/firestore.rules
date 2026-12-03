@@ -37,6 +37,16 @@ service cloud.firestore {
     function onlyChanged(keys) { return changed().hasOnly(keys); }
     function text(v, min, max) { return v is string && v.size() >= min && v.size() <= max; }
     function optText(v, max) { return v == null || (v is string && v.size() <= max); }
+    function email(v) { return optText(v, 254); }
+    function phone(v) { return optText(v, 30); }
+    function id(v) { return v is string && v.size() >= 1 && v.size() <= 128; }
+    function optId(v) { return v == null || id(v); }
+    // Notification preferences: exactly these four switches, all booleans.
+    function prefsOk(p) {
+      return p is map && p.keys().hasOnly(['reportUpdates', 'infoRequests', 'announcements', 'listings'])
+        && (!('reportUpdates' in p) || p.reportUpdates is bool) && (!('infoRequests' in p) || p.infoRequests is bool)
+        && (!('announcements' in p) || p.announcements is bool) && (!('listings' in p) || p.listings is bool);
+    }
 
     function isOpen(s) { return s in ['submitted', 'under_review', 'in_progress', 'awaiting_resident']; }
     // Mirrors AGENCY_TRANSITIONS in src/domain/reportWorkflow.ts.
@@ -55,7 +65,7 @@ service cloud.firestore {
       // Anyone may ask for access; nobody can grant it to themselves…
       allow create: if signedIn() && uid == me()
         && d().keys().hasOnly(['role', 'fullName', 'email', 'createdAt'])
-        && d().role == 'pending' && text(d().fullName, 1, 120) && d().createdAt == request.time;
+        && d().role == 'pending' && text(d().fullName, 1, 120) && text(d().email, 0, 254) && d().createdAt == request.time;
       allow update: if
         // …except an admin changing someone else's role,
         (isAdmin() && uid != me() && onlyChanged(['role']) && d().role in ['pending', 'agent', 'admin'])
@@ -76,9 +86,9 @@ service cloud.firestore {
       allow read: if signedIn() && (uid == me() || isStaff());
       allow create: if signedIn() && uid == me()
         && d().keys().hasOnly(['fullName', 'email', 'phone', 'prefs', 'createdAt'])
-        && text(d().fullName, 1, 120) && optText(d().phone, 30) && d().createdAt == request.time;
+        && text(d().fullName, 1, 120) && email(d().email) && phone(d().phone) && prefsOk(d().prefs) && d().createdAt == request.time;
       allow update: if signedIn() && uid == me() && onlyChanged(['fullName', 'phone', 'prefs'])
-        && text(d().fullName, 1, 120) && optText(d().phone, 30);
+        && text(d().fullName, 1, 120) && phone(d().phone) && prefsOk(d().prefs);
     }
 
     // ------------------------------------------------------------ real estate
@@ -112,6 +122,7 @@ service cloud.firestore {
         && d().keys().hasOnly(['uid', 'unitId', 'residenceId', 'code', 'occupancy', 'fullName', 'email', 'phone', 'createdAt'])
         && d().uid == me() && mid == me() + '_' + d().unitId
         && d().occupancy in ['owner', 'tenant'] && d().createdAt == request.time
+        && text(d().fullName, 1, 120) && email(d().email) && phone(d().phone) && text(d().code, 8, 8)
         && get(/databases/$(database)/documents/unitCodes/$(d().code)).data.unitId == d().unitId
         && get(/databases/$(database)/documents/unitCodes/$(d().code)).data.residenceId == d().residenceId);
       allow delete: if isStaff() || (signedIn() && resource.data.uid == me());
@@ -151,6 +162,11 @@ service cloud.firestore {
           'residentEmail', 'category', 'title', 'description', 'location', 'urgency', 'status', 'assigneeId', 'assigneeName',
           'scheduledAt', 'feedback', 'lastEventId', 'residentActivity', 'createdAt', 'updatedAt'])
         && d().residentId == me() && d().status == 'submitted'
+        && text(d().residentName, 1, 120) && phone(d().residentPhone) && email(d().residentEmail)
+        && d().number is int && id(d().lastEventId)
+        && d().unitLabel is map && d().unitLabel.keys().hasOnly(['residenceName', 'buildingName', 'number', 'floor'])
+        && text(d().unitLabel.residenceName, 1, 120) && optText(d().unitLabel.buildingName, 60) && text(d().unitLabel.number, 0, 20)
+        && (d().unitLabel.floor == null || d().unitLabel.floor is int)
         && d().assigneeId == null && d().assigneeName == null && d().scheduledAt == null && d().feedback == null
         && d().residentActivity == null
         && d().createdAt == request.time && d().updatedAt == request.time
@@ -245,7 +261,10 @@ service cloud.firestore {
       allow read: if signedIn() && resource.data.uid == me();
       allow update: if signedIn() && resource.data.uid == me() && onlyChanged(['read']) && request.resource.data.read == true;
       // Staff notify residents; residents only get their own "submitted" receipt.
-      allow create: if isStaff() || (signedIn() && request.resource.data.uid == me() && request.resource.data.type == 'report_submitted');
+      allow create: if isStaff() || (signedIn() && d().uid == me() && d().type == 'report_submitted'
+        && d().keys().hasOnly(['uid', 'type', 'reportId', 'unitId', 'status', 'announcementId', 'read', 'at'])
+        && id(d().reportId) && id(d().unitId) && d().status == 'submitted' && d().announcementId == null
+        && d().read == false && d().at == request.time);
     }
 
     match /announcements/{aid} {
@@ -263,7 +282,9 @@ service cloud.firestore {
       allow create: if signedIn()
         && request.resource.data.keys().hasOnly(['listingId', 'uid', 'name', 'phone', 'email', 'message', 'preferredContact', 'handled', 'at'])
         && request.resource.data.uid == me() && request.resource.data.handled == false && request.resource.data.at == request.time
-        && text(request.resource.data.name, 2, 120) && text(request.resource.data.phone, 8, 30) && optText(request.resource.data.message, 800);
+        && text(request.resource.data.name, 2, 120) && text(request.resource.data.phone, 8, 30) && optText(request.resource.data.message, 800)
+        && email(request.resource.data.email) && id(request.resource.data.listingId)
+        && request.resource.data.preferredContact in ['phone', 'email'];
       allow read, update, delete: if isStaff();
     }
   }
